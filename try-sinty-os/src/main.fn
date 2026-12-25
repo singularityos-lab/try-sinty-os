@@ -1,0 +1,348 @@
+package trysinty
+
+import linux
+import std.collections
+import std.env
+import std.format
+import std.fs
+import std.io
+import std.text
+import texts
+import virtualization
+
+fn screenWidth() u32 { 1280 }
+
+fn screenHeight() u32 { 800 }
+
+fn usage() String {
+    "usage: try-sinty-os [--channel NAME] [--memory MIB] [--control DIR] [--remove]\n\n" +
+        "Downloads Sinty OS and opens it in a window. Nothing is installed, and what\n" +
+        "you do inside is forgotten when you close it.\n\n" +
+        "  --channel NAME  the release channel to take the system from\n" +
+        "  --memory MIB    the memory to give it\n" +
+        "  --control DIR   a directory other programs drive the machine through\n" +
+        "  --remove        delete what was downloaded\n"
+}
+
+struct options {
+    channel String
+    memory u64
+    control String
+    remove bool
+    failure String
+}
+
+fn optionsOf(args [String]) options {
+    var asked = options { channel = "canary" memory = 0 control = "" remove = false failure = "" }
+    var index usize = 0
+    while index < len(args) {
+        const name = text.Copy(args[index])
+        index += 1
+        if name == "--remove" {
+            asked.remove = true
+            continue
+        }
+        if index >= len(args) {
+            asked.failure = "help"
+            return asked
+        }
+        const value = text.Copy(args[index])
+        index += 1
+        if name == "--channel" && value != "" && !text.Contains(value, "/") {
+            asked.channel = value
+            continue
+        }
+        if name == "--control" {
+            asked.control = value
+            continue
+        }
+        const number = texts.ParseUnsigned(value, 10, 32) else { 0 }
+        if name != "--memory" || number < 1024 {
+            asked.failure = "help"
+            return asked
+        }
+        asked.memory = number
+    }
+    asked
+}
+
+fn variable(name String) String {
+    const found = env.Get(name) else { return "" }
+    const value = found else { return "" }
+    value
+}
+
+fn storeDirectory() String {
+    const data = variable("XDG_DATA_HOME")
+    if text.StartsWith(data, "/") return data + "/try-sinty-os"
+    variable("HOME") + "/.local/share/try-sinty-os"
+}
+
+fn exists(path String) bool {
+    const found = fs.Exists(path) else { return false }
+    found
+}
+
+fn makeDirectories(path String) void {
+    const parts = texts.Split(path, 47)
+    var built = ""
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        index += 1
+        if part == "" { continue }
+        built = built + "/" + part
+        if exists(built) { continue }
+        match linux.MakeDirectory(built, 448) {
+            Ok: {}
+            Err(problem): { discard problem }
+        }
+    }
+}
+
+fn removeTree(path String) void {
+    match fs.RemoveTree(path, 4096, 16) {
+        Ok: {}
+        Err(problem): { discard problem }
+    }
+}
+
+// Removes every release kept but `version`.
+fn removeOthers(store String, version String) void {
+    const names = linux.Subdirectories(store) else { return }
+    const listed = texts.Lines(names)
+    var index = 0
+    while index < listed.Len() {
+        const name = listed.At(index)
+        index += 1
+        if name != "" && name != version { removeTree(store + "/" + name) }
+    }
+}
+
+// The newest release already here, or nothing.
+fn releaseHere(store String) String {
+    const written = fs.ReadTextSync(store + "/current", 256) else { return "" }
+    const version = texts.Trim(written)
+    if version == "" || !exists(store + "/" + version + "/ready") return ""
+    version
+}
+
+// OpenSSL looks for the certificates where its own system keeps them; every
+// other system has them at one of these.
+fn findCertificates() void {
+    if variable("SSL_CERT_FILE") != "" return
+    const places = texts.Fields(
+        "/etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt " +
+        "/etc/ssl/ca-bundle.pem /etc/ssl/cert.pem /etc/ca-certificates/extracted/tls-ca-bundle.pem"
+    )
+    var index = 0
+    while index < places.Len() {
+        if exists(places.At(index)) {
+            match linux.SetEnvironment("SSL_CERT_FILE", places.At(index)) {
+                Ok: {}
+                Err(problem): { discard problem }
+            }
+            return
+        }
+        index += 1
+    }
+}
+
+// The work of the program that downloads, until the release is ready.
+fn download(asked options, store String, report reporter) void {
+    findCertificates()
+    makeDirectories(store)
+    const asking = spawn release(text.Copy(asked.channel))
+    const manifestAnswer = $asking.wait()
+    const manifest = manifestAnswer else reason {
+        const kept = releaseHere(store)
+        if kept == "" {
+            report.say("e", reason)
+            return
+        }
+        report.say("r", kept)
+        return
+    }
+    const version = text.Copy(manifest.Version)
+    const directory = store + "/" + version
+    if !exists(directory + "/ready") {
+        makeDirectories(directory)
+        report.say("s", "Downloading " + manifest.ProductName + " " + manifest.ProductVersion)
+        const room = linux.FreeSpace(store) else { 0 }
+        const block = u64.From(manifest.RootFSBlockSize) else { 0 }
+        const needed = (manifest.BlockCount() - blocksStored(directory)) * block + 268435456
+        if manifest.BlockCount() >= blocksStored(directory) && room < needed {
+            report.say("e", "Sinty OS needs " + format.U64(needed / 1048576) + " MB of free disk space")
+            return
+        }
+        const preparing = spawn prepare($manifest, text.Copy(directory), report)
+        const outcome = $preparing.wait()
+        outcome else reason {
+            report.say("e", reason)
+            return
+        }
+    }
+    match fs.WriteTextAtomic(store + "/current", version + "\n", 256) {
+        Ok: {}
+        Err(problem): { discard problem }
+    }
+    removeOthers(store, version)
+    report.say("r", version)
+}
+
+// What the program that downloads said last.
+struct news {
+    words String
+    done u64
+    total u64
+    version String
+    failure String
+    rest String
+    changed bool
+
+    fn line(&self, said String) void {
+        const kind = slice(said, 0, 1)
+        const value = slice(said, 1, text.ByteLen(said))
+        self.changed = true
+        if kind == "s" { self.words = text.Copy(value) }
+        if kind == "e" { self.failure = text.Copy(value) }
+        if kind == "r" { self.version = text.Copy(value) }
+        if kind != "p" return
+        const halves = texts.Cut(value, " ")
+        const done = texts.ParseUnsigned(halves.Before, 10, 64) else { 0 }
+        const total = texts.ParseUnsigned(halves.After, 10, 64) else { 0 }
+        self.done = done
+        self.total = total
+    }
+
+    // Reads what has arrived; tells whether the program is still there.
+    fn read(&self, descriptor i32) bool {
+        const got = linux.ReadSome(descriptor, 4096) else problem { return linux.NothingYet(problem) }
+        if lengthOf(got) == 0 return false
+        const said = got.Text() else { return true }
+        self.rest = self.rest + said
+        while true {
+            const halves = texts.Cut(self.rest, "\n")
+            if !halves.Found return true
+            self.line(halves.Before)
+            self.rest = text.Copy(halves.After)
+        }
+        true
+    }
+
+    fn sentence(self) String {
+        if self.failure != "" return text.Copy(self.failure)
+        if self.total == 0 || self.words == "" return text.Copy(self.words)
+        self.words + "  " + format.U64(self.done * 100 / self.total) + "%"
+    }
+}
+
+fn fail(reason String) i32 {
+    discard io.WriteStderrText("try-sinty-os: " + reason + "\n")
+    1
+}
+
+// Why this computer cannot run the machine, or nothing.
+fn obstacle() String {
+    if !exists("/dev/kvm") return "Turn on virtualization in the firmware settings of this computer"
+    if !linux.Writable("/dev/kvm") return "Your account may not use /dev/kvm: add it to the kvm group"
+    ""
+}
+
+fn memoryFor(asked u64) u64 {
+    if asked != 0 return asked
+    const written = fs.ReadTextSync("/proc/meminfo", 65536) else { return 3072 }
+    const fields = texts.Fields(texts.Cut(written, "MemTotal:").After)
+    if fields.Len() == 0 return 3072
+    const kilobytes = texts.ParseUnsigned(fields.At(0), 10, 64) else { return 3072 }
+    const half = kilobytes / 2048
+    if half < 2048 return 2048
+    if half > 4096 return 4096
+    half
+}
+
+fn start(asked options, directory String, $window own virtualization.Window) i32 {
+    const commandLine = fs.ReadTextSync(directory + "/cmdline", 65536) else { return fail("cannot read " + directory) }
+    var processors = virtualization.HostProcessors()
+    if processors > 4 { processors = 4 }
+    virtualization.RunIn($own virtualization.Config {
+        Boot = virtualization.LinuxBoot {
+            Kernel = directory + "/linux"
+            Initrd = directory + "/initrd"
+            CommandLine = texts.Trim(commandLine) + " sing.live=1 sing.portable=1 sing.try=1 sinty.render=software"
+            Files = collections.NewQueue<virtualization.GuestFile>()
+        }
+        Memory = memoryFor(asked.memory)
+        Processors = processors
+        Window = true
+        Input = false
+        Sound = true
+        Width = screenWidth()
+        Height = screenHeight()
+        Order = .Xrgb
+        Control = text.Copy(asked.control)
+        Heads = ""
+        Disk = directory + "/disk.img"
+        Data = ""
+        Graphics = ""
+        Gpu = ""
+    }, $window)
+}
+
+fn main(args [String]) i32 {
+    const asked = optionsOf(args)
+    if asked.failure != "" {
+        discard io.WriteStdoutText(usage())
+        return 2
+    }
+    const store = storeDirectory()
+    if asked.remove {
+        removeTree(store)
+        return 0
+    }
+    const ends = linux.Pipe() else { return fail("cannot make a pipe") }
+    const child = linux.Fork() else { return fail("cannot start the download") }
+    if child == 0 {
+        linux.CloseDescriptor(ends.Reader)
+        match linux.EndWithParent(15) {
+            Ok: {}
+            Err(problem): { discard problem }
+        }
+        if obstacle() == "" { download(asked, store, reporter { descriptor = ends.Writer }) }
+        linux.ExitNow(0)
+    }
+    linux.CloseDescriptor(ends.Writer)
+    match linux.DoNotWait(ends.Reader) {
+        Ok: {}
+        Err(problem): { discard problem }
+    }
+    const opened = virtualization.OpenWindowOf("dev.sinty.try", "Try Sinty OS", screenWidth(), screenHeight(), .Xrgb) else reason {
+        return fail("no Wayland session to open a window in: " + reason)
+    }
+    var window = opened
+    const shown = newPicture(u64.From(screenWidth()), u64.From(screenHeight()))
+    var devices = virtualization.NewDevices(false)
+    var latest = news { words = "" done = 0 total = 0 version = "" failure = obstacle() rest = "" changed = true }
+    var here = true
+    while latest.version == "" {
+        window.Dispatch(&devices)
+        if window.Closed() return 0
+        if here {
+            here = latest.read(ends.Reader)
+            if !here && latest.version == "" && latest.failure == "" {
+                latest.failure = "The download stopped"
+                latest.changed = true
+            }
+        }
+        const changed = latest.changed
+        if changed {
+            shown.drawBar(latest.done, latest.total)
+            shown.drawWords(latest.sentence())
+            latest.changed = false
+            if latest.failure != "" { discard fail(latest.failure) }
+        }
+        window.Present(shown.pixels, changed, 0, screenHeight() - 1)
+        linux.Pause(20)
+    }
+    start(asked, store + "/" + latest.version, $window)
+}

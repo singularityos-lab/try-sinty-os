@@ -1,0 +1,47 @@
+name: Build
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Install Foundation
+        env:
+          FOUNDATION_VERSION: 1.7.0
+          FOUNDATION_SHA256: 9b36146b12d924527717c405848928e4ccb78192c2661c18985088f8823301a5
+        run: |
+          archive="foundation-$FOUNDATION_VERSION-linux-x86_64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/mirkobrombin/foundation-lang/releases/download/v$FOUNDATION_VERSION/$archive"
+          echo "$FOUNDATION_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/foundation"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/foundation" --strip-components=1
+          echo "$RUNNER_TEMP/foundation/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          (cd try-sinty-os && foundationc package fetch .)
+          mkdir -p out
+          sh scripts/static.sh out/try-sinty-os
+          file out/try-sinty-os
+          (cd out && sha256sum try-sinty-os > try-sinty-os.sha256)
+
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --title "Try Sinty OS ${GITHUB_REF_NAME#v}" --generate-notes out/try-sinty-os out/try-sinty-os.sha256 -R "$GITHUB_REPOSITORY"

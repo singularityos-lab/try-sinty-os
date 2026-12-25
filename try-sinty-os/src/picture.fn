@@ -1,0 +1,130 @@
+package trysinty
+
+import std.bytes
+import std.text
+import virtualization
+
+// What the window shows until the system starts: the logo, a bar and a line
+// of words.
+struct picture {
+    pixels virtualization.Block
+    width u64
+    height u64
+    logo own bytes.Bytes
+    widths own bytes.Bytes
+    letters own bytes.Bytes
+    sheet u64
+
+    fn dot(self, x u64, y u64, light u64) void {
+        if x >= self.width || y >= self.height return
+        const level = u32.From(light) else { return }
+        self.pixels.Poke32((y * self.width + x) * 4, level * 65793)
+    }
+
+    fn fill(self, x u64, y u64, width u64, height u64, light u64) void {
+        var row u64 = 0
+        while row < height {
+            var column u64 = 0
+            while column < width {
+                self.dot(x + column, y + row, light)
+                column += 1
+            }
+            row += 1
+        }
+    }
+
+    fn drawLogo(self) void {
+        const size = logoSize()
+        const left = (self.width - size) / 2
+        const top = self.height / 2 - size
+        var at u64 = 0
+        while at < size * size {
+            self.dot(left + at % size, top + at / size, byteOf(self.logo, at))
+            at += 1
+        }
+    }
+
+    fn drawBar(self, done u64, total u64) void {
+        const width u64 = 240
+        const left = (self.width - width) / 2
+        const top = self.height / 2 + 56
+        self.fill(left, top, width, 4, 51)
+        if total == 0 return
+        var filled = width * done / total
+        if filled > width { filled = width }
+        self.fill(left, top, filled, 4, 255)
+    }
+
+    fn widthOf(self, code u64) u64 {
+        if code < 32 || code > 126 return 0
+        byteOf(self.widths, code - 32)
+    }
+
+    fn lineWidth(self, words String) u64 {
+        const codes = bytes.FromText(words)
+        var width u64 = 0
+        var at u64 = 0
+        while at < lengthOf(codes) {
+            width += self.widthOf(byteOf(codes, at))
+            at += 1
+        }
+        width
+    }
+
+    fn drawLetter(self, code u64, left u64, top u64) void {
+        var from u64 = 0
+        var before u64 = 32
+        while before < code {
+            from += self.widthOf(before)
+            before += 1
+        }
+        const width = self.widthOf(code)
+        var row u64 = 0
+        while row < letterHeight() {
+            var column u64 = 0
+            while column < width {
+                const light = byteOf(self.letters, row * self.sheet + from + column)
+                self.dot(left + column, top + row, light * 7 / 10)
+                column += 1
+            }
+            row += 1
+        }
+    }
+
+    fn drawWords(self, words String) void {
+        const top = self.height / 2 + 88
+        self.fill(0, top, self.width, letterHeight(), 0)
+        const width = self.lineWidth(words)
+        if width > self.width return
+        var left = (self.width - width) / 2
+        const codes = bytes.FromText(words)
+        var at u64 = 0
+        while at < lengthOf(codes) {
+            const code = byteOf(codes, at)
+            if code >= 32 && code <= 126 { self.drawLetter(code, left, top) }
+            left += self.widthOf(code)
+            at += 1
+        }
+    }
+}
+
+fn decoded(value String) own bytes.Bytes {
+    const data = bytes.DecodeBase64(value) else { return bytes.FromText("") }
+    data
+}
+
+fn newPicture(width u64, height u64) own picture {
+    const letters = decoded(letterData())
+    const sheet = lengthOf(letters) / letterHeight()
+    const made = own picture {
+        pixels = virtualization.NewBlock(width * height * 4)
+        width = width
+        height = height
+        logo = decoded(logoData())
+        widths = decoded(letterWidths())
+        letters = letters
+        sheet = sheet
+    }
+    made.drawLogo()
+    made
+}

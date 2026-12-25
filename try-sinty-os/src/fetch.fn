@@ -1,0 +1,273 @@
+package trysinty
+
+import bootkit
+import download
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import std.time
+import texts
+
+fn feed(channel String) String { "https://updates.sinty.dev/" + channel + "/" }
+
+// The key that signs every release's signing certificate.
+fn rootKey() own bytes.Bytes {
+    const key = bytes.DecodeBase64("xQAjkF8zg3a91EWU4v66rc8PLFwlyPFL4lVjrcSL458=") else { return bytes.FromText("") }
+    key
+}
+
+// Where the program that downloads says how far it is: a line for each
+// change, starting with the letter of its kind.
+struct reporter {
+    descriptor i32
+
+    fn say(self, kind String, words String) void {
+        match linux.WriteAll(self.descriptor, bytes.FromText(kind + words + "\n")) {
+            Ok: {}
+            Err(problem): { discard problem }
+        }
+    }
+
+    fn progress(self, done u64, total u64) void {
+        self.say("p", format.U64(done) + " " + format.U64(total))
+    }
+}
+
+task small($url String) Result<own bytes.Bytes, String> {
+    var attempt = 0
+    while true {
+        const fetching = spawn download.Fetch(text.Copy(url), 0, 0, 4194304)
+        const outcome = $fetching.wait()
+        const problem = match outcome {
+            Ok(part): {
+                const download.Part { Body Total Partial Validator } = part
+                discard Total
+                discard Partial
+                discard Validator
+                return .Ok(Body)
+            }
+            Err(error): error
+        }
+        attempt += 1
+        if attempt >= 4 || !download.Retryable(problem) return .Err(download.Describe(problem))
+        linux.Pause(1000)
+    }
+    .Err("")
+}
+
+// Fetches the manifest of a channel's release and checks it was signed for
+// it by the holder of the root key.
+task release($channel String) Result<bootkit.Manifest, String> {
+    const base = feed(channel)
+    const asking = spawn small(base + "signing-cert.json")
+    const certificateAnswer = $asking.wait()
+    const certificate = certificateAnswer else reason { return .Err(reason) }
+    const askingSign = spawn small(base + "signing-cert.json.sig")
+    const certificateSignAnswer = $askingSign.wait()
+    const certificateSign = certificateSignAnswer else reason { return .Err(reason) }
+    const askingManifest = spawn small(base + "manifest.json")
+    const manifestAnswer = $askingManifest.wait()
+    const manifest = manifestAnswer else reason { return .Err(reason) }
+    const askingManifestSign = spawn small(base + "manifest.json.sig")
+    const manifestSignAnswer = $askingManifestSign.wait()
+    const manifestSign = manifestSignAnswer else reason { return .Err(reason) }
+    const now = u64.From(time.Now().Unix())
+    const signing = bootkit.VerifyCert(certificate, certificateSign, rootKey(), now) else reason { return .Err(reason) }
+    if !bootkit.VerifySigned(signing.Key, manifest, manifestSign) return .Err("the release is not signed by Sinty")
+    const parsed = bootkit.ParseManifest(manifest) else reason { return .Err(reason) }
+    match bootkit.ParseRFC3339(parsed.Expires) {
+        Some(limit): {
+            if now > limit return .Err("the release feed has expired")
+        }
+        None: {}
+    }
+    if parsed.RootFSBlocks == "" || parsed.OddBlocks || parsed.RootFSBlockSize <= 0 {
+        return .Err("the release does not list its blocks")
+    }
+    .Ok(parsed)
+}
+
+fn attempts() u64 { 6 }
+
+// A run of blocks of the image of the system.
+struct piece {
+    body own bytes.Bytes
+    total u64
+    problem String
+}
+
+task fetchPiece($url String, first u64, size u64) piece {
+    var attempt u64 = 0
+    var problem = ""
+    while attempt < attempts() {
+        if attempt > 0 { linux.Pause(attempt * 1500) }
+        attempt += 1
+        const fetching = spawn download.Fetch(text.Copy(url), first, first + size - 1, size)
+        const outcome = $fetching.wait()
+        match outcome {
+            Ok(part): {
+                const download.Part { Body Total Partial Validator } = part
+                discard Validator
+                if Partial return piece { body = Body total = Total problem = "" }
+                problem = "the server does not send parts of a file"
+            }
+            Err(error): {
+                problem = download.Describe(error)
+                if !download.Retryable(error) { attempt = attempts() }
+            }
+        }
+    }
+    piece { body = bytes.FromText("") total = 0 problem = problem }
+}
+
+fn blocksStored(directory String) u64 {
+    const written = fs.ReadTextSync(directory + "/blocks", 64) else { return 0 }
+    const number = texts.ParseUnsigned(texts.Trim(written), 10, 64) else { return 0 }
+    number
+}
+
+fn storeBlocks(directory String, count u64) void {
+    match fs.WriteTextAtomic(directory + "/blocks", format.U64(count) + "\n", 64) {
+        Ok: {}
+        Err(problem): { discard problem }
+    }
+}
+
+// Checks the blocks of a piece against the signed list and writes them into
+// the image, returning what went wrong or nothing.
+fn storePiece(path String, manifest bootkit.Manifest, block u64, body bytes.Bytes) String {
+    const size = u64.From(manifest.RootFSBlockSize) else { return "the release has no block size" }
+    var at u64 = 0
+    var index = block
+    while at < lengthOf(body) {
+        var end = at + size
+        if end > lengthOf(body) { end = lengthOf(body) }
+        const part = body.Slice(at, end) else { return "out of memory" }
+        if index >= manifest.BlockCount() || sumOf(part) != manifest.BlockHash(index) {
+            return "a part of the system arrived damaged"
+        }
+        linux.WriteRange(path, 1048576 + index * size, part) else problem { return linux.Describe(problem) }
+        at = end
+        index += 1
+    }
+    ""
+}
+
+fn blocksInFlight() u64 { 4 }
+
+// Downloads what `directory` misses of a release and makes the image the
+// machine starts from.
+task prepare($manifest bootkit.Manifest, $directory String, report reporter) Result<void, String> {
+    const image = directory + "/disk.img"
+    const size = u64.From(manifest.RootFSBlockSize) else { return .Err("the release has no block size") }
+    const count = manifest.BlockCount()
+    var done = blocksStored(directory)
+    if done > count { done = 0 }
+    if done == 0 {
+        match fs.RemoveFile(image) {
+            Ok: {}
+            Err(problem): { discard problem }
+        }
+        match linux.OpenFile(image, linux.ReadWriteFlag() | linux.CreateFlag(), 384) {
+            Ok(descriptor): { linux.CloseDescriptor(descriptor) }
+            Err(problem): { return .Err(linux.Describe(problem)) }
+        }
+    }
+    var total u64 = 0
+    report.progress(done, count + 4)
+    while done < count {
+        const one = spawn fetchPiece(text.Copy(manifest.RootFSURL), done * size, size)
+        const two = spawn fetchPiece(text.Copy(manifest.RootFSURL), nextBlock(done, 1, count) * size, size)
+        const three = spawn fetchPiece(text.Copy(manifest.RootFSURL), nextBlock(done, 2, count) * size, size)
+        const four = spawn fetchPiece(text.Copy(manifest.RootFSURL), nextBlock(done, 3, count) * size, size)
+        const first = $one.wait()
+        const second = $two.wait()
+        const third = $three.wait()
+        const fourth = $four.wait()
+        total = first.total
+        const start = done
+        var problem = keep(image, manifest, start, 0, first)
+        if problem == "" { problem = keep(image, manifest, start, 1, second) }
+        if problem == "" { problem = keep(image, manifest, start, 2, third) }
+        if problem == "" { problem = keep(image, manifest, start, 3, fourth) }
+        if problem != "" return .Err(problem)
+        done += blocksInFlight()
+        if done > count { done = count }
+        storeBlocks(directory, done)
+        report.progress(done, count + 4)
+    }
+    if total == 0 {
+        const asking = spawn fetchPiece(text.Copy(manifest.RootFSURL), 0, 4096)
+        const answer = $asking.wait()
+        total = answer.total
+    }
+    if total == 0 return .Err("the size of the system is unknown")
+    const tree = directory + "/tree"
+    const treeAsking = spawn fetchFile(text.Copy(manifest.RootFSHashTreeURL), text.Copy(tree), text.Copy(manifest.RootFSHashTreeHash))
+    const treeProblem = $treeAsking.wait()
+    if treeProblem != "" return .Err(treeProblem)
+    report.progress(count + 2, count + 4)
+    const kernel = directory + "/kernel.efi"
+    const kernelAsking = spawn fetchFile(text.Copy(manifest.KernelcacheURL), text.Copy(kernel), text.Copy(manifest.KernelcacheHash))
+    const kernelProblem = $kernelAsking.wait()
+    if kernelProblem != "" return .Err(kernelProblem)
+    report.progress(count + 3, count + 4)
+    takeKernel(kernel, directory) else reason { return .Err(reason) }
+    const treeSize = fs.Size(tree) else { return .Err("cannot read the hash tree") }
+    const shape = layoutFor(total, treeSize)
+    writeTables(image, shape) else problem { return .Err(linux.Describe(problem)) }
+    placeFile(tree, image, shape.treeFirst * sectorSize()) else problem { return .Err(linux.Describe(problem)) }
+    removeQuietly(tree)
+    removeQuietly(kernel)
+    linux.SyncPath(image) else problem { return .Err(linux.Describe(problem)) }
+    fs.WriteTextAtomic(directory + "/ready", manifest.ProductName + "\n", 256) else { return .Err("cannot write in " + directory) }
+    report.progress(count + 4, count + 4)
+    .Ok
+}
+
+fn nextBlock(done u64, step u64, count u64) u64 {
+    if done + step >= count return count - 1
+    done + step
+}
+
+fn keep(image String, manifest bootkit.Manifest, start u64, step u64, got piece) String {
+    if got.problem != "" return text.Copy(got.problem)
+    if start + step >= manifest.BlockCount() return ""
+    storePiece(image, manifest, start + step, got.body)
+}
+
+task fetchFile($url String, $path String, $hash String) String {
+    const fetching = spawn download.FetchTo($url, text.Copy(path))
+    const outcome = $fetching.wait()
+    match outcome {
+        Ok(size): { discard size }
+        Err(problem): { return download.Describe(problem) }
+    }
+    match bootkit.VerifySHA256(path, hash) {
+        Ok: ""
+        Err(reason): {
+            removeQuietly(path)
+            reason
+        }
+    }
+}
+
+fn placeFile(from String, into String, offset u64) Result<void, linux.Error> {
+    var done u64 = 0
+    while true {
+        const part = linux.ReadRange(from, done, 4194304) else error { return .Err(error) }
+        if lengthOf(part) == 0 return .Ok
+        linux.WriteRange(into, offset + done, part) else error { return .Err(error) }
+        done += lengthOf(part)
+    }
+    .Ok
+}
+
+fn removeQuietly(path String) void {
+    match fs.RemoveFile(path) {
+        Ok: {}
+        Err(problem): { discard problem }
+    }
+}

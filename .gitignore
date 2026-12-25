@@ -1,0 +1,4 @@
+/try-sinty-os/build/
+/*.static
+/static.*
+/out/

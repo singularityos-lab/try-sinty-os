@@ -1,0 +1,71 @@
+package trysinty
+
+import linux
+import std.bytes
+import std.text
+
+// The parts of a unified kernel image a machine is started with.
+struct kernelParts {
+    commandLine String
+}
+
+fn sectionName(data bytes.Bytes, at u64) String {
+    var name = ""
+    var index u64 = 0
+    while index < 8 {
+        const code = byteOf(data, at + index)
+        if code == 0 break
+        name = name + letter(code)
+        index += 1
+    }
+    name
+}
+
+fn copyRange(from String, offset u64, length u64, into String) Result<void, linux.Error> {
+    const target = linux.OpenFile(into, linux.WriteOnlyFlag() | linux.CreateFlag() | linux.TruncateFlag(), 384) else error {
+        return .Err(error)
+    }
+    var done u64 = 0
+    while done < length {
+        var size = length - done
+        if size > 4194304 { size = 4194304 }
+        const piece = linux.ReadRange(from, offset + done, size) else error {
+            linux.CloseDescriptor(target)
+            return .Err(error)
+        }
+        if lengthOf(piece) == 0 break
+        linux.WriteAll(target, piece) else error {
+            linux.CloseDescriptor(target)
+            return .Err(error)
+        }
+        done += lengthOf(piece)
+    }
+    linux.CloseDescriptor(target)
+    .Ok
+}
+
+// Takes the kernel, its first files and its command line out of the unified
+// kernel image at `path`, as files of `directory`.
+fn takeKernel(path String, directory String) Result<void, String> {
+    const start = linux.ReadRange(path, 0, 65536) else { return .Err("cannot read the kernel") }
+    const header = little(start, 60, 4)
+    if little(start, header, 4) != 17744 return .Err("the kernel is not a unified kernel image")
+    const count = little(start, header + 6, 2)
+    const first = header + 24 + little(start, header + 20, 2)
+    var found = 0
+    var index u64 = 0
+    while index < count {
+        const at = first + index * 40
+        index += 1
+        const name = sectionName(start, at)
+        if name != ".linux" && name != ".initrd" && name != ".cmdline" { continue }
+        var length = little(start, at + 8, 4)
+        const stored = little(start, at + 16, 4)
+        if stored < length { length = stored }
+        const target = directory + "/" + slice(name, 1, text.ByteLen(name))
+        copyRange(path, little(start, at + 20, 4), length, target) else { return .Err("cannot unpack the kernel") }
+        found += 1
+    }
+    if found != 3 return .Err("the kernel image is incomplete")
+    .Ok
+}

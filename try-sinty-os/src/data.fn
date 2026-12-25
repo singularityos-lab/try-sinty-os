@@ -1,0 +1,111 @@
+package trysinty
+
+import std.bytes
+
+// Returns the byte at `at`, or zero past the end.
+fn byteOf(data bytes.Bytes, at u64) u64 {
+    const value = data.At(at) else { return 0 }
+    value
+}
+
+fn lengthOf(data bytes.Bytes) u64 {
+    const size = data.Len() else { return 0 }
+    size
+}
+
+// Reads `size` bytes as a number, the lowest byte first.
+fn little(data bytes.Bytes, at u64, size u64) u64 {
+    var value u64 = 0
+    var index = size
+    while index > 0 {
+        index -= 1
+        value = value * 256 + byteOf(data, at + index)
+    }
+    value
+}
+
+// A run of bytes put together piece by piece.
+struct writer {
+    builder own bytes.Builder
+
+    fn number(&self, value u64, size u64) void {
+        var rest = value
+        var index u64 = 0
+        while index < size {
+            discard self.builder.WriteByte(rest % 256)
+            rest = rest / 256
+            index += 1
+        }
+    }
+
+    fn text(&self, value String) void {
+        discard self.builder.Write(bytes.FromText(value))
+    }
+
+    fn data(&self, value bytes.Bytes) void {
+        discard self.builder.Write(value)
+    }
+
+    // Adds zeros until the run is `size` bytes long.
+    fn pad(&self, size u64) void {
+        const written = self.builder.Len() else { return }
+        var length = written
+        while length < size {
+            discard self.builder.WriteByte(0)
+            length += 1
+        }
+    }
+
+    fn finish(&self) own bytes.Bytes {
+        const done = self.builder.Finish() else { return bytes.FromText("") }
+        done
+    }
+}
+
+fn newWriter(limit u64) own writer {
+    const made = bytes.NewBuilder(limit) else { panic("out of memory") }
+    own writer { builder = made }
+}
+
+fn hexDigit(value u64) String {
+    const digits = "0123456789abcdef"
+    slice(digits, value, value + 1)
+}
+
+fn hexOf(data bytes.Bytes) String {
+    var written = ""
+    var at u64 = 0
+    while at < lengthOf(data) {
+        const value = byteOf(data, at)
+        written = written + hexDigit(value / 16) + hexDigit(value % 16)
+        at += 1
+    }
+    written
+}
+
+// Returns the SHA-256 of a run of bytes in lowercase hexadecimal, or
+// nothing when it cannot be computed.
+fn sumOf(data bytes.Bytes) String {
+    var hasher = bytes.NewSha256()
+    hasher.WriteBytes(data) else { return "" }
+    const sum = hasher.Finish() else { return "" }
+    hexOf(sum)
+}
+
+// The CRC-32 the GUID partition table is checked with.
+fn crcOf(data bytes.Bytes) u64 {
+    var crc u64 = 4294967295
+    var at u64 = 0
+    while at < lengthOf(data) {
+        crc = crc ^ byteOf(data, at)
+        var bit = 0
+        while bit < 8 {
+            const odd = crc % 2 == 1
+            crc = crc / 2
+            if odd { crc = crc ^ 3988292384 }
+            bit += 1
+        }
+        at += 1
+    }
+    crc ^ 4294967295
+}

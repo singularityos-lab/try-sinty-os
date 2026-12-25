@@ -1,0 +1,11 @@
+format foundation.package/v1
+name trysinty
+version 0.1.0
+language 1
+target linux
+source src
+dependency bootkit ^0.1.0 registry foundation
+dependency download ^0.1.5 registry foundation
+dependency linux ^0.2.3 registry foundation
+dependency texts ^0.1.13 registry foundation
+dependency virtualization ^0.2.1 registry foundation

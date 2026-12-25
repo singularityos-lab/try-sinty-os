@@ -1,0 +1,111 @@
+package trysinty
+
+import linux
+import std.bytes
+
+// The disk the machine starts from: a GUID partition table with the image of
+// the system and the tree its blocks are checked against.
+struct layout {
+    rootFirst u64
+    rootSectors u64
+    treeFirst u64
+    treeSectors u64
+    sectors u64
+}
+
+fn sectorSize() u64 { 512 }
+
+fn aligned(sector u64) u64 { (sector + 2047) / 2048 * 2048 }
+
+fn layoutFor(root u64, tree u64) layout {
+    const rootFirst u64 = 2048
+    const rootSectors = (root + sectorSize() - 1) / sectorSize()
+    const treeFirst = aligned(rootFirst + rootSectors)
+    const treeSectors = (tree + sectorSize() - 1) / sectorSize()
+    layout {
+        rootFirst = rootFirst
+        rootSectors = rootSectors
+        treeFirst = treeFirst
+        treeSectors = treeSectors
+        sectors = aligned(treeFirst + treeSectors) + 2048
+    }
+}
+
+fn randomId() own bytes.Bytes {
+    const made = linux.RandomBytes(16) else { return bytes.FromText("sinty os trial id") }
+    made
+}
+
+fn addPartition(&table writer, name String, first u64, sectors u64) void {
+    // The type of a Linux data partition, 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
+    table.number(5148323022478130607, 8)
+    table.number(16464394807540545934, 8)
+    table.data(randomId())
+    table.number(first, 8)
+    table.number(first + sectors - 1, 8)
+    table.number(0, 8)
+    const letters = bytes.FromText(name)
+    var at u64 = 0
+    while at < 36 {
+        table.number(byteOf(letters, at), 2)
+        at += 1
+    }
+}
+
+fn tableHeader(shape layout, id bytes.Bytes, tableSum u64, position u64, other u64, entries u64, sum u64) own bytes.Bytes {
+    var header = newWriter(512)
+    header.text("EFI PART")
+    header.number(65536, 4)
+    header.number(92, 4)
+    header.number(sum, 4)
+    header.number(0, 4)
+    header.number(position, 8)
+    header.number(other, 8)
+    header.number(34, 8)
+    header.number(shape.sectors - 34, 8)
+    header.data(id)
+    header.number(entries, 8)
+    header.number(128, 4)
+    header.number(128, 4)
+    header.number(tableSum, 4)
+    header.finish()
+}
+
+fn signedHeader(shape layout, id bytes.Bytes, tableSum u64, position u64, other u64, entries u64) own bytes.Bytes {
+    const bare = tableHeader(shape, id, tableSum, position, other, entries, 0)
+    var padded = newWriter(512)
+    padded.data(tableHeader(shape, id, tableSum, position, other, entries, crcOf(bare)))
+    padded.pad(512)
+    padded.finish()
+}
+
+// Writes both partition tables into the image at `path`.
+fn writeTables(path String, shape layout) Result<void, linux.Error> {
+    var table = newWriter(16384)
+    addPartition(&table, "sing-portable-root", shape.rootFirst, shape.rootSectors)
+    addPartition(&table, "sing-portable-hash", shape.treeFirst, shape.treeSectors)
+    table.pad(16384)
+    const entries = table.finish()
+    const sum = crcOf(entries)
+    const id = randomId()
+    const last = shape.sectors - 1
+    var guard = newWriter(512)
+    guard.pad(446)
+    guard.number(131072, 4)
+    guard.number(4294967278, 4)
+    guard.number(1, 4)
+    guard.number(last, 4)
+    guard.pad(510)
+    guard.number(43605, 2)
+    const first = guard.finish()
+    const descriptor = linux.OpenFile(path, linux.ReadWriteFlag() | linux.CreateFlag(), 384) else error { return .Err(error) }
+    const sized = linux.Resize(descriptor, shape.sectors * sectorSize())
+    linux.CloseDescriptor(descriptor)
+    sized else error { return .Err(error) }
+    linux.WriteRange(path, 0, first) else error { return .Err(error) }
+    linux.WriteRange(path, 512, signedHeader(shape, id, sum, 1, last, 2)) else error { return .Err(error) }
+    linux.WriteRange(path, 1024, entries) else error { return .Err(error) }
+    linux.WriteRange(path, (last - 32) * 512, entries) else error { return .Err(error) }
+    linux.WriteRange(path, last * 512, signedHeader(shape, id, sum, last, 1, last - 32)) else error { return .Err(error) }
+    .Ok
+}

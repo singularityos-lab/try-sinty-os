@@ -1,0 +1,7 @@
+package trysinty
+
+import texts
+
+fn slice(value String, start u64, end u64) String { texts.Slice(value, start, end) }
+
+fn letter(code u64) String { texts.FromCode(code) }
