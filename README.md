@@ -38,7 +38,8 @@ The machine has no network yet.
 The Foundation SDK and podman, or another engine named by `CONTAINER_ENGINE`:
 
 ```sh
-sh scripts/static.sh try-sinty-os
+(cd try-sinty-os && foundation package update . --compiler "$(command -v foundationc)")
+sh scripts/static.sh out/try-sinty-os
 ```
 
 `scripts/pictures.py` writes `src/pictures.fn` from the logo and the Inter font

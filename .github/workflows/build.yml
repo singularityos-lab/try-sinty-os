@@ -34,7 +34,7 @@ jobs:
 
       - name: Build
         run: |
-          (cd try-sinty-os && foundationc package fetch .)
+          (cd try-sinty-os && foundation package update . --compiler "$(command -v foundationc)")
           mkdir -p out
           sh scripts/static.sh out/try-sinty-os
           file out/try-sinty-os

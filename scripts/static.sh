@@ -8,10 +8,11 @@
 # usage: static.sh [OUTPUT]
 set -eu
 output=$(realpath -m "${1:-try-sinty-os}")
+mkdir -p "$(dirname "$output")"
 cd "$(dirname "$0")/../try-sinty-os"
 compiler=$(command -v "${FOUNDATIONC:-foundationc}")
 sdk=${FOUNDATION_SDK_ROOT:-$(dirname "$(dirname "$(readlink -f "$compiler")")")}
-cache=${FOUNDATION_PACKAGE_CACHE:-$HOME/.cache/foundation/packages}
+cache=${FOUNDATION_PACKAGE_CACHE:-${FOUNDATION_HOME:-$HOME/.cache/foundation}/store}
 engine=${CONTAINER_ENGINE:-podman}
 work=$(mktemp -d "$(dirname "$output")/static.XXXXXX")
 trap 'rm -rf "$work"' EXIT
