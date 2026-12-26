@@ -277,6 +277,7 @@ fn start(asked options, directory String, $window own virtualization.Window) i32
         Window = true
         Input = false
         Sound = true
+        Network = true
         Width = screenWidth()
         Height = screenHeight()
         Order = .Xrgb

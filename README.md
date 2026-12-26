@@ -23,7 +23,8 @@ session, 4 GB of memory and 2 GB of free disk space.
    [Sinty Virtualization](https://github.com/singularityos-lab/sinty-virtualization)
    on KVM. The image is read-only, and the changes stay in memory.
 
-The machine has no network yet.
+The machine reaches the internet through the connection of the computer, as any
+other program does. Nothing outside can open a connection to it.
 
 ## Options
 
