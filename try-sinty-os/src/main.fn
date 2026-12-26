@@ -276,6 +276,7 @@ fn start(asked options, directory String, $window own virtualization.Window) i32
         Processors = processors
         Window = true
         Input = false
+        Tablet = true
         Sound = true
         Network = true
         Width = screenWidth()
@@ -322,7 +323,7 @@ fn main(args [String]) i32 {
     }
     var window = opened
     const shown = newPicture(u64.From(screenWidth()), u64.From(screenHeight()))
-    var devices = virtualization.NewDevices(false)
+    var devices = virtualization.NewDevices(false, false)
     var latest = news { words = "" done = 0 total = 0 version = "" failure = obstacle() rest = "" changed = true }
     var here = true
     while latest.version == "" {
